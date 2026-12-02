@@ -3,6 +3,7 @@ import { Express } from '#model'
 import { Path } from '#components'
 import { Logger } from '#utils'
 import path from 'path'
+import { stat } from 'node:fs/promises'
 import { randomUUID } from 'crypto'
 import { Config } from '#components'
 const TASK_STATUS = new Map()
@@ -288,31 +289,42 @@ export class JMComicPlugin extends plugin {
     }
 
     async deliverPDF(e, pdfPath, id, config) {
+        let sizeWarning
         try {
-            await e.reply(`${EMOJI.PDF} PDF生成完成\n${EMOJI.LOCK} 正在发送PDF...`)
-            let res
-            if (!segment.file)
-                if (e.isGroup) {
-                    if (e.group.sendFile) res = await e.group.sendFile(pdfPath)
-                    else res = await e.group.fs.upload(pdfPath)
-                } else {
-                    res = await e.friend.sendFile(pdfPath)
-                }
-            else res = await e.reply(segment.file(pdfPath))
-            if (!res) throw res
-            return
+            const configuredLimit = config.maxSize * 1024 * 1024
+            const limit = e.bot.adapter?.name === 'QQBot'
+                ? Math.min(configuredLimit, 200_000_000)
+                : configuredLimit
+            const { size } = await stat(pdfPath)
+
+            if (size > limit) {
+                sizeWarning = `PDF 超出直传大小上限（${size.toLocaleString('en-US')} / ${limit.toLocaleString('en-US')} 字节）`
+            } else {
+                await e.reply(`${EMOJI.PDF} PDF生成完成\n${EMOJI.LOCK} 正在发送PDF...`)
+                let res
+                if (!segment.file)
+                    if (e.isGroup) {
+                        if (e.group.sendFile) res = await e.group.sendFile(pdfPath)
+                        else res = await e.group.fs.upload(pdfPath)
+                    } else {
+                        res = await e.friend.sendFile(pdfPath)
+                    }
+                else res = await e.reply(segment.file(pdfPath))
+                if (!res) throw res
+                return
+            }
         } catch (error) {
             Logger.warn(`[JM] 直接发送PDF失败: ${id}`, error)
         }
 
         if (config.sendAsLink) {
-            await this.sendFallbackLink(e, id, config)
+            await this.sendFallbackLink(e, id, config, sizeWarning)
         } else {
-            await e.reply(`${EMOJI.ERROR} 发送PDF失败`)
+            await e.reply(`${EMOJI.ERROR} ${sizeWarning ?? '发送PDF失败'}`)
         }
     }
 
-    async sendFallbackLink(e, id, config) {
+    async sendFallbackLink(e, id, config, reason = 'PDF直接发送失败') {
         const passcode = randomUUID().split('-')[0]
         const baseUrl = this.generateBaseUrl(e, config.host)
 
@@ -323,7 +335,7 @@ export class JMComicPlugin extends plugin {
         }
 
         await this.sendFormattedReply(e, [
-            `${EMOJI.PDF} PDF直接发送失败`,
+            `${EMOJI.PDF} ${reason}`,
             `${EMOJI.LINK} 备用通道建立`,
             `🆔 ${id}`,
             `⏳ ${config.time}分钟有效期`,
