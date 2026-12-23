@@ -46,7 +46,7 @@ export class JMComicPlugin extends plugin {
             rule: [
                 { reg: /^[#/]?jmd\s*\d+$/i, fnc: 'download' },
                 { reg: /^[#/]?jm\s*\d+$/i, fnc: 'pdf' },
-                { reg: /^[#/]?清理jm\s*(\S*)/i, fnc: 'clean' },
+                { reg: /^[#/]?清理jm\s*(\S*)/i, fnc: 'clean', permission: 'master' },
                 { reg: /^[#/]?jm随机(本子)?/i, fnc: 'random' },
                 { reg: /^[#/]?jm(帮助|help|说明|功能)$/i, fnc: 'help' },
             ],
@@ -185,6 +185,11 @@ export class JMComicPlugin extends plugin {
     }
 
     async clean(e) {
+        if (!e.isMaster) {
+            await e.reply('暂无权限，只有主人才能操作')
+            return false
+        }
+
         const arg = e.msg.replace(/^[#/]清理jm\s*/i, '').trim()
         let options = { includeImages: false, pdfType: 'none' }
         const typeMap = {
