@@ -1042,7 +1042,12 @@ class ImageDownloader {
         );
         const fileStream = fs.createWriteStream(temporaryPath, { flags: 'wx' });
         await pipeline(limitedBody, sizeLimiter, fileStream);
-        await fs.promises.rename(temporaryPath, localPath);
+        try {
+          await fs.promises.rename(temporaryPath, localPath);
+        } catch (error) {
+          if (!(await Utils.fileExists(localPath))) throw error;
+          await fs.promises.unlink(temporaryPath).catch(() => {});
+        }
         Logger.info(`成功下载图片到: ${localPath}`);
         return { path: localPath, index };
       } catch (error) {
