@@ -5,6 +5,8 @@ import { Logger } from "#utils";
 import fetch from "node-fetch";
 import fs from "fs";
 import path from "path";
+import { randomUUID } from "crypto";
+import { Readable, Transform } from "stream";
 import { pipeline } from "stream/promises";
 import { PDFDocument, rgb, StandardFonts } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
@@ -925,6 +927,10 @@ class ImageDownloader {
     const delayBetweenImages = options.delay || this.config.download.retry_delay || CONSTANTS.DEFAULT_DELAY;
     const maxRetryDelay = options.maxRetryDelay || this.config.download.max_retry_delay || CONSTANTS.MAX_RETRY_DELAY;
     const concurrent = options.concurrent || this.config.download.concurrent || 10;
+    const configuredMaxImageSize = this.config.file.max_image_size;
+    const maxImageSize = Number.isSafeInteger(configuredMaxImageSize) && configuredMaxImageSize > 0
+      ? configuredMaxImageSize
+      : CONSTANTS.MAX_IMAGE_SIZE;
     
     Logger.info(`开始下载图片，共${artworks.length}张，重试次数: ${retryCount}, 延迟: ${delayBetweenImages}ms, 并发数: ${concurrent}`);
     
@@ -942,7 +948,7 @@ class ImageDownloader {
     const downloadedImages = [];
     for (const batch of batches) {
       const downloadPromises = batch.map((artwork, index) => 
-        this.downloadSingleImage(artwork, pid, cacheDir, index + 1, retryCount, maxRetryDelay)
+        this.downloadSingleImage(artwork, pid, cacheDir, index + 1, retryCount, maxRetryDelay, maxImageSize)
       );
       
       const results = await Promise.all(downloadPromises);
@@ -967,10 +973,11 @@ class ImageDownloader {
     return downloadedImages.sort((a, b) => a.index - b.index);
   }
 
-  async downloadSingleImage(artwork, pid, cacheDir, index, retryCount, maxRetryDelay) {
+  async downloadSingleImage(artwork, pid, cacheDir, index, retryCount, maxRetryDelay, maxImageSize) {
     const originalUrl = artwork.original;
     const fileName = path.basename(originalUrl);
     const localPath = path.join(cacheDir, `${pid}_${fileName}`);
+    const temporaryPath = `${localPath}.${randomUUID()}.part`;
     
     if (await Utils.fileExists(localPath)) {
       Logger.info(`使用本地缓存: ${localPath}`);
@@ -978,34 +985,77 @@ class ImageDownloader {
     }
     
     let lastError = null;
+    let response;
     for (let attempt = 0; attempt <= retryCount; attempt++) {
       try {
         if (attempt > 0) {
           Logger.info(`第${attempt}次重试下载图片: ${originalUrl}`);
         }
         
-        const response = await fetch(originalUrl, { headers: this.headers });
+        response = await fetch(originalUrl, { headers: this.headers });
         if (!response.ok) {
           throw new Error(`下载失败: ${response.status} ${response.statusText}`);
         }
-        
-        try {
-          const fileStream = fs.createWriteStream(localPath);
-          await pipeline(response.body, fileStream);
-          Logger.info(`成功下载图片到: ${localPath}`);
-          return { path: localPath, index };
-        } catch (streamError) {
-          Logger.error(`流下载失败，尝试替代方法`, streamError);
-          const arrayBuffer = await response.arrayBuffer();
-          await fs.promises.writeFile(localPath, Buffer.from(arrayBuffer));
-          Logger.info(`使用替代方法成功下载图片到: ${localPath}`);
-          return { path: localPath, index };
+        const contentLength = Number(response.headers.get('content-length'));
+        if (Number.isFinite(contentLength) && contentLength > maxImageSize) {
+          await response.body?.cancel().catch(() => {});
+          const error = new Error(`图片超过大小限制: ${contentLength} / ${maxImageSize} 字节`);
+          error.code = 'ERR_IMAGE_SIZE_LIMIT';
+          throw error;
         }
+        if (!response.body) {
+          throw new Error('下载响应没有图片数据');
+        }
+
+        let downloadedSize = 0;
+        const sizeLimiter = new Transform({
+          transform(chunk, encoding, callback) {
+            downloadedSize += chunk.length;
+            if (downloadedSize > maxImageSize) {
+              const error = new Error(`图片超过大小限制: ${downloadedSize} / ${maxImageSize} 字节`);
+              error.code = 'ERR_IMAGE_SIZE_LIMIT';
+              callback(error);
+              return;
+            }
+            callback(null, chunk);
+          },
+        });
+        const responseBody = response.body;
+        const limitedBody = Readable.from(
+          (async function* () {
+            const reader = responseBody.getReader();
+            let reachedEnd = false;
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) {
+                  reachedEnd = true;
+                  return;
+                }
+                yield value;
+              }
+            } finally {
+              if (!reachedEnd) await reader.cancel().catch(() => {});
+              reader.releaseLock();
+            }
+          })(),
+        );
+        const fileStream = fs.createWriteStream(temporaryPath, { flags: 'wx' });
+        await pipeline(limitedBody, sizeLimiter, fileStream);
+        try {
+          await fs.promises.rename(temporaryPath, localPath);
+        } catch (error) {
+          if (!(await Utils.fileExists(localPath))) throw error;
+          await fs.promises.unlink(temporaryPath).catch(() => {});
+        }
+        Logger.info(`成功下载图片到: ${localPath}`);
+        return { path: localPath, index };
       } catch (error) {
+        await fs.promises.unlink(temporaryPath).catch(() => {});
         lastError = error;
         Logger.error(`下载图片失败 (尝试 ${attempt+1}/${retryCount+1}): ${originalUrl}`, error);
         
-        if (attempt === retryCount) return null;
+        if (error.code === 'ERR_IMAGE_SIZE_LIMIT' || attempt === retryCount) return null;
         
         const retryDelay = Math.min(500 * Math.pow(1.5, attempt), maxRetryDelay);
         await new Promise(resolve => setTimeout(resolve, retryDelay));
